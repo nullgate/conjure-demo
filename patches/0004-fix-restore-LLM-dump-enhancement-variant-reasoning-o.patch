@@ -1,0 +1,59 @@
+From 6ac01a9ae3425c50e680a328fc1a6f0afa7fc36c Mon Sep 17 00:00:00 2001
+From: nullgate <nullgate@outlook.com>
+Date: Fri, 13 Feb 2026 16:42:13 +0800
+Subject: [PATCH 4/6] fix: restore LLM dump enhancement
+ (variant/reasoning/options/providerOptions) after rebase
+
+---
+ packages/opencode/src/session/llm.ts | 17 +++++++++++++++--
+ 1 file changed, 15 insertions(+), 2 deletions(-)
+
+diff --git a/packages/opencode/src/session/llm.ts b/packages/opencode/src/session/llm.ts
+index b2f868a9e..e7a18cee2 100644
+--- a/packages/opencode/src/session/llm.ts
++++ b/packages/opencode/src/session/llm.ts
+@@ -52,7 +52,12 @@ export namespace LLM {
+     return _dumpRemaining > 0
+   }
+ 
+-  function dumpInput(input: StreamInput, system: string[], maxOutputTokens: number | undefined) {
++  function dumpInput(
++    input: StreamInput,
++    system: string[],
++    maxOutputTokens: number | undefined,
++    extra?: { options?: Record<string, any>; providerOptions?: Record<string, any>; variant?: string },
++  ) {
+     if (!LLM_DEBUG_DIR) return ""
+     if (input.agent.name === "title") return ""
+     try {
+@@ -68,10 +73,14 @@ export namespace LLM {
+         model: `${input.model.providerID}/${input.model.id}`,
+         agent: input.agent.name,
+         mode: input.agent.mode,
++        variant: extra?.variant,
++        reasoning: input.model.capabilities?.reasoning,
+         systemParts: system.length,
+         systemChars: system.reduce((s, x) => s + x.length, 0),
+         messageCount: input.messages.length,
+         maxOutputTokens,
++        options: extra?.options,
++        providerOptions: extra?.providerOptions,
+         system,
+         messages: input.messages,
+       }, null, 2))
+@@ -267,7 +276,11 @@ export namespace LLM {
+     // ── LLM debug dump (input) ──────────────────────────────────
+     let _dumpTag = ""
+     if (shouldDump()) {
+-      _dumpTag = dumpInput(input, system, maxOutputTokens)
++      _dumpTag = dumpInput(input, system, maxOutputTokens, {
++        options: params.options,
++        providerOptions: ProviderTransform.providerOptions(input.model, params.options),
++        variant: input.user.variant,
++      })
+     }
+ 
+     return streamText({
+-- 
+2.43.0
+

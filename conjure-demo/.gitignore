@@ -1,0 +1,7 @@
+.opencode/ephemeral/
+.opencode/bun.lock
+.opencode/node_modules/
+.opencode/package.json
+calldump-*
+*.log
+/session-*.md

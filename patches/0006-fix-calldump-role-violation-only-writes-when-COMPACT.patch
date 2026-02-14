@@ -1,0 +1,46 @@
+From 00893208ebf9ac4d7698a6906f0b694fffdca1e7 Mon Sep 17 00:00:00 2001
+From: nullgate <nullgate@outlook.com>
+Date: Sat, 14 Feb 2026 07:46:21 +0800
+Subject: [PATCH 6/6] fix: calldump-role-violation only writes when
+ COMPACTION_DEBUG_DIR is set
+
+---
+ packages/opencode/src/session/message-v2.ts | 15 +++++++++------
+ 1 file changed, 9 insertions(+), 6 deletions(-)
+
+diff --git a/packages/opencode/src/session/message-v2.ts b/packages/opencode/src/session/message-v2.ts
+index 8d5591a1e..b4a7affc0 100644
+--- a/packages/opencode/src/session/message-v2.ts
++++ b/packages/opencode/src/session/message-v2.ts
+@@ -4,6 +4,7 @@ import { NamedError } from "@opencode-ai/util/error"
+ import { APICallError, convertToModelMessages, LoadAPIKeyError, type ModelMessage, type UIMessage } from "ai"
+ import { Identifier } from "../id/id"
+ import { appendFileSync } from "fs"
++import { join } from "path"
+ import { LSP } from "../lsp"
+ import { Snapshot } from "@/snapshot"
+ import { fn } from "@/util/fn"
+@@ -723,12 +724,14 @@ export namespace MessageV2 {
+     }
+     if (violations.length > 0) {
+       // Warn: data violates Anthropic's strict user/assistant alternation requirement.
+-      // Dump to ./calldump-role-violation.log in cwd for post-mortem analysis.
+-      try {
+-        const ts = new Date().toISOString()
+-        appendFileSync("calldump-role-violation.log",
+-          `${ts} WARN consecutive-role-merge: ${result.length}→${merged.length} msgs, ${violations.length} violations: ${violations.map(v => `[${v.index}]${v.role}`).join(",")}\n`)
+-      } catch {}
++      const debugDir = process.env.OPENCODE_COMPACTION_DEBUG_DIR
++      if (debugDir) {
++        try {
++          const ts = new Date().toISOString()
++          appendFileSync(join(debugDir, "calldump-role-violation.log"),
++            `${ts} WARN consecutive-role-merge: ${result.length}→${merged.length} msgs, ${violations.length} violations: ${violations.map(v => `[${v.index}]${v.role}`).join(",")}\n`)
++        } catch {}
++      }
+     }
+ 
+     return convertToModelMessages(
+-- 
+2.43.0
+

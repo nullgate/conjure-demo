@@ -1,0 +1,176 @@
+From 5296cc09b51de981263b3e35210f3bfdd9c0cb33 Mon Sep 17 00:00:00 2001
+From: nullgate <nullgate@outlook.com>
+Date: Thu, 12 Feb 2026 18:14:24 +0800
+Subject: [PATCH 2/6] =?UTF-8?q?feat:=20C-class=20patches=20=E2=80=94=20LLM?=
+ =?UTF-8?q?=20debug=20dump,=20snapshot=20capture,=20maxOutputTokensOverrid?=
+ =?UTF-8?q?e?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ packages/opencode/src/session/llm.ts | 119 ++++++++++++++++++++++++---
+ 1 file changed, 109 insertions(+), 10 deletions(-)
+
+diff --git a/packages/opencode/src/session/llm.ts b/packages/opencode/src/session/llm.ts
+index fa8803912..b2f868a9e 100644
+--- a/packages/opencode/src/session/llm.ts
++++ b/packages/opencode/src/session/llm.ts
+@@ -27,6 +27,81 @@ export namespace LLM {
+   const log = Log.create({ service: "llm" })
+   export const OUTPUT_TOKEN_MAX = ProviderTransform.OUTPUT_TOKEN_MAX
+ 
++  // ── LLM debug dump ────────────────────────────────────────────
++  // Controlled by OPENCODE_LLM_DEBUG_DIR env var + trigger file:
++  //   .dump-count-N → dump next N LLM calls (N=1-9)
++  //   Trigger file deleted on detection, counter kept in memory, no persistence needed.
++  const LLM_DEBUG_DIR = process.env.OPENCODE_LLM_DEBUG_DIR
++  let _dumpSeq = 0
++  let _dumpRemaining = 0
++
++  function shouldDump(): boolean {
++    if (!LLM_DEBUG_DIR) return false
++    // If counter exhausted, check for new trigger file
++    if (_dumpRemaining <= 0) {
++      try {
++        const { readdirSync, unlinkSync } = require("fs")
++        const files = readdirSync(LLM_DEBUG_DIR) as string[]
++        const match = files.find((f: string) => /^\.dump-count-[1-9]$/.test(f))
++        if (match) {
++          _dumpRemaining = parseInt(match.charAt(match.length - 1), 10)
++          try { unlinkSync(`${LLM_DEBUG_DIR}/${match}`) } catch {}
++        }
++      } catch {}
++    }
++    return _dumpRemaining > 0
++  }
++
++  function dumpInput(input: StreamInput, system: string[], maxOutputTokens: number | undefined) {
++    if (!LLM_DEBUG_DIR) return ""
++    if (input.agent.name === "title") return ""
++    try {
++      const { mkdirSync, writeFileSync } = require("fs")
++      mkdirSync(LLM_DEBUG_DIR, { recursive: true })
++      const ts = new Date().toISOString().replace(/[:.]/g, "-")
++      const seq = String(++_dumpSeq).padStart(4, "0")
++      const tag = `${ts}_${seq}_${input.agent.name}`
++      writeFileSync(`${LLM_DEBUG_DIR}/${tag}_input.json`, JSON.stringify({
++        seq: _dumpSeq,
++        time: new Date().toISOString(),
++        sessionID: input.sessionID,
++        model: `${input.model.providerID}/${input.model.id}`,
++        agent: input.agent.name,
++        mode: input.agent.mode,
++        systemParts: system.length,
++        systemChars: system.reduce((s, x) => s + x.length, 0),
++        messageCount: input.messages.length,
++        maxOutputTokens,
++        system,
++        messages: input.messages,
++      }, null, 2))
++      _dumpRemaining--
++      return tag
++    } catch { return "" }
++  }
++
++  function dumpOutput(tag: string, result: { text: string; usage: any; finishReason: string; toolCalls?: any[] }) {
++    if (!LLM_DEBUG_DIR || !tag) return
++    try {
++      const { writeFileSync } = require("fs")
++      writeFileSync(`${LLM_DEBUG_DIR}/${tag}_output.json`, JSON.stringify({
++        time: new Date().toISOString(),
++        finishReason: result.finishReason,
++        textLength: result.text?.length || 0,
++        toolCallCount: result.toolCalls?.length || 0,
++        usage: result.usage,
++        text: result.text,
++        toolCalls: result.toolCalls,
++      }, null, 2))
++    } catch {}
++  }
++
++  // ── Snapshot: capture final messages sent to API ──────────────
++  let _lastMessages: ModelMessage[] = []
++  export function getLastMessages(): ModelMessage[] {
++    return _lastMessages
++  }
++
+   export type StreamInput = {
+     user: MessageV2.User
+     sessionID: string
+@@ -39,6 +114,7 @@ export namespace LLM {
+     tools: Record<string, Tool>
+     retries?: number
+     toolChoice?: "auto" | "required" | "none"
++    maxOutputTokensOverride?: number
+   }
+ 
+   export type StreamOutput = StreamTextResult<ToolSet, unknown>
+@@ -149,7 +225,11 @@ export namespace LLM {
+     )
+ 
+     const maxOutputTokens =
+-      isCodex || provider.id.includes("github-copilot") ? undefined : ProviderTransform.maxOutputTokens(input.model)
++      input.maxOutputTokensOverride
++        ? input.maxOutputTokensOverride
++        : isCodex || provider.id.includes("github-copilot")
++          ? undefined
++          : ProviderTransform.maxOutputTokens(input.model)
+ 
+     const tools = await resolveTools(input)
+ 
+@@ -173,7 +253,34 @@ export namespace LLM {
+       })
+     }
+ 
++    // Capture final messages for snapshot
++    _lastMessages = [
++      ...system.map(
++        (x): ModelMessage => ({
++          role: "system",
++          content: x,
++        }),
++      ),
++      ...input.messages,
++    ]
++
++    // ── LLM debug dump (input) ──────────────────────────────────
++    let _dumpTag = ""
++    if (shouldDump()) {
++      _dumpTag = dumpInput(input, system, maxOutputTokens)
++    }
++
+     return streamText({
++      onFinish(event) {
++        if (_dumpTag) {
++          dumpOutput(_dumpTag, {
++            text: event.text,
++            usage: event.usage,
++            finishReason: event.finishReason,
++            toolCalls: event.toolCalls,
++          })
++        }
++      },
+       onError(error) {
+         l.error("stream error", {
+           error,
+@@ -226,15 +333,7 @@ export namespace LLM {
+         ...headers,
+       },
+       maxRetries: input.retries ?? 0,
+-      messages: [
+-        ...system.map(
+-          (x): ModelMessage => ({
+-            role: "system",
+-            content: x,
+-          }),
+-        ),
+-        ...input.messages,
+-      ],
++      messages: _lastMessages,
+       model: wrapLanguageModel({
+         model: language,
+         middleware: [
+-- 
+2.43.0
+

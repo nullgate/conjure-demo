@@ -1,0 +1,372 @@
+From 0a6c17ebf534cc7ccb723a859d8513eae32999a5 Mon Sep 17 00:00:00 2001
+From: nullgate <nullgate@outlook.com>
+Date: Thu, 12 Feb 2026 18:12:37 +0800
+Subject: [PATCH 1/6] =?UTF-8?q?feat:=20B-class=20patches=20=E2=80=94=20fla?=
+ =?UTF-8?q?g=20env=20vars,=20watermark=20calibration,=20budget=20constrain?=
+ =?UTF-8?q?t,=20systemEstimate?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ packages/opencode/src/flag/flag.ts         |   6 +
+ packages/opencode/src/session/processor.ts | 251 ++++++++++++++++++++-
+ packages/opencode/src/session/prompt.ts    |   2 +
+ 3 files changed, 257 insertions(+), 2 deletions(-)
+
+diff --git a/packages/opencode/src/flag/flag.ts b/packages/opencode/src/flag/flag.ts
+index dfcb88bc5..7ec7ef75b 100644
+--- a/packages/opencode/src/flag/flag.ts
++++ b/packages/opencode/src/flag/flag.ts
+@@ -53,6 +53,12 @@ export namespace Flag {
+   export const OPENCODE_EXPERIMENTAL_MARKDOWN = truthy("OPENCODE_EXPERIMENTAL_MARKDOWN")
+   export const OPENCODE_MODELS_URL = process.env["OPENCODE_MODELS_URL"]
+   export const OPENCODE_MODELS_PATH = process.env["OPENCODE_MODELS_PATH"]
++  export const OPENCODE_COMPACTION_RECALL_PROMPT = process.env["OPENCODE_COMPACTION_RECALL_PROMPT"]
++  export const OPENCODE_COMPACTION_CONTINUE_PROMPT = process.env["OPENCODE_COMPACTION_CONTINUE_PROMPT"]
++  export const OPENCODE_COMPACTION_DEBUG_DIR = process.env["OPENCODE_COMPACTION_DEBUG_DIR"]
++  export const OPENCODE_USAGE_LOG = process.env["OPENCODE_USAGE_LOG"]
++  export const OPENCODE_SESSION_TOKEN_BUDGET = number("OPENCODE_SESSION_TOKEN_BUDGET")  // effective tokens budget
++  export const OPENCODE_SNAPSHOT_DIR = process.env["OPENCODE_SNAPSHOT_DIR"]
+ 
+   function number(key: string) {
+     const value = process.env[key]
+diff --git a/packages/opencode/src/session/processor.ts b/packages/opencode/src/session/processor.ts
+index 8e7472e2f..a9e07d22e 100644
+--- a/packages/opencode/src/session/processor.ts
++++ b/packages/opencode/src/session/processor.ts
+@@ -3,6 +3,7 @@ import { Log } from "@/util/log"
+ import { Identifier } from "@/id/id"
+ import { Session } from "."
+ import { Agent } from "@/agent/agent"
++import z from "zod"
+ import { Snapshot } from "@/snapshot"
+ import { SessionSummary } from "./summary"
+ import { Bus } from "@/bus"
+@@ -15,11 +16,166 @@ import { Config } from "@/config/config"
+ import { SessionCompaction } from "./compaction"
+ import { PermissionNext } from "@/permission/next"
+ import { Question } from "@/question"
++import { Flag } from "@/flag/flag"
++import { BusEvent } from "@/bus/bus-event"
++import { appendFileSync, mkdirSync, readFileSync, writeFileSync, existsSync } from "fs"
++import { createHash } from "crypto"
++import { dirname, join } from "path"
+ 
+ export namespace SessionProcessor {
++  export const Event = {
++    CompactionStats: BusEvent.define(
++      "session.compaction.stats",
++      z.object({
++        sessionID: z.string(),
++        pre: z.object({
++          realMessageTokens: z.number(),
++          ratio: z.number(),
++          total: z.number(),
++          prelude: z.object({ count: z.number(), tokens: z.number() }),
++          interlude: z.object({ count: z.number(), tokens: z.number() }),
++          temporal: z.object({ count: z.number(), tokens: z.number() }),
++        }),
++        post: z.object({
++          realMessageTokens: z.number(),
++        }),
++      }),
++    ),
++  }
+   const DOOM_LOOP_THRESHOLD = 3
+   const log = Log.create({ service: "session.processor" })
+ 
++  // ── Usage tracking ──────────────────────────────────────────────
++  const usageLogPath = Flag.OPENCODE_USAGE_LOG
++  let usageLogReady = false
++  let cumEffectiveTokens = 0  // session cumulative effective tokens
++
++  // ── Watermark: real context size from API for compaction calibration ──
++  // Persisted to .opencode/watermark.json so it survives process restarts.
++  // Keys are hashed session IDs (a directory may have multiple sessions).
++  const WATERMARK_FILE = join(".opencode", "watermark.json")
++  const sessionWatermarks: Record<string, { realMessageTokens: number; ts: number }> = loadWatermarks()
++
++  function hashSID(sessionID: string): string {
++    return createHash("sha256").update(sessionID).digest("hex").slice(0, 16)
++  }
++
++  function loadWatermarks(): Record<string, { realMessageTokens: number; ts: number }> {
++    try {
++      if (existsSync(WATERMARK_FILE)) {
++        return JSON.parse(readFileSync(WATERMARK_FILE, "utf-8"))
++      }
++    } catch {}
++    return {}
++  }
++
++  function persistWatermarks() {
++    try {
++      mkdirSync(dirname(WATERMARK_FILE), { recursive: true })
++      writeFileSync(WATERMARK_FILE, JSON.stringify(sessionWatermarks))
++    } catch {}
++  }
++
++  export function getWatermark(sessionID: string) {
++    return sessionWatermarks[hashSID(sessionID)] ?? null
++  }
++
++  // ── Pre-compaction watermark: saved before reset, consumed on first post-compaction finish-step ──
++  const preCompactionState: Record<string, {
++    watermark: { realMessageTokens: number; ts: number }
++    anchorStats: {
++      total: number
++      ratio: number
++      prelude: { count: number; tokens: number }
++      interlude: { count: number; tokens: number }
++      temporal: { count: number; tokens: number }
++    }
++  }> = {}
++
++  /**
++   * Reset watermark for a session (called after compaction completes).
++   * Saves the old watermark + anchor stats so the next finish-step can emit
++   * a CompactionStats event comparing pre vs post context size.
++   */
++  export function resetWatermark(sessionID: string, anchorStats: {
++    total: number
++    ratio: number
++    prelude: { count: number; tokens: number }
++    interlude: { count: number; tokens: number }
++    temporal: { count: number; tokens: number }
++  }) {
++    const key = hashSID(sessionID)
++    const old = sessionWatermarks[key]
++    if (old) {
++      preCompactionState[key] = { watermark: old, anchorStats }
++    }
++    delete sessionWatermarks[key]
++    persistWatermarks()
++  }
++
++  // ── Snapshot: dump messages + usage per LLM call ──────────────
++  const snapshotDir = Flag.OPENCODE_SNAPSHOT_DIR
++  let snapshotReady = false
++
++  function writeSnapshot(entry: {
++    sessionID: string
++    messageID: string
++    agent: string
++    modelID: string
++    providerID: string
++    tokens: {
++      input: number
++      output: number
++      reasoning: number
++      cache: { read: number; write: number }
++    }
++    cost: number
++    finish: string
++    messages: any[]
++  }) {
++    if (!snapshotDir) return
++    try {
++      if (!snapshotReady) {
++        mkdirSync(snapshotDir, { recursive: true })
++        snapshotReady = true
++      }
++      const line = JSON.stringify({ ts: new Date().toISOString(), ...entry })
++      appendFileSync(join(snapshotDir, "messages.jsonl"), line + "\n")
++    } catch {}
++  }
++
++  function effectiveTokens(tokens: { input: number; output: number; reasoning: number; cache: { read: number } }) {
++    // effective = input + cache_read×0.1 + (output+reasoning)×5
++    return Math.round(tokens.input + tokens.cache.read * 0.1 + (tokens.output + tokens.reasoning) * 5)
++  }
++
++  function logUsage(entry: {
++    sessionID: string
++    messageID: string
++    providerID: string
++    modelID: string
++    agent: string
++    tokens: {
++      input: number
++      output: number
++      reasoning: number
++      cache: { read: number; write: number }
++    }
++    cost: number
++    cumEffective: number
++    finish: string
++  }) {
++    if (!usageLogPath) return
++    try {
++      if (!usageLogReady) {
++        mkdirSync(dirname(usageLogPath), { recursive: true })
++        usageLogReady = true
++      }
++      const line = JSON.stringify({ ts: new Date().toISOString(), ...entry })
++      appendFileSync(usageLogPath, line + "\n")
++    } catch {}
++  }
++
+   export type Info = Awaited<ReturnType<typeof create>>
+   export type Result = Awaited<ReturnType<Info["process"]>>
+ 
+@@ -28,12 +184,14 @@ export namespace SessionProcessor {
+     sessionID: string
+     model: Provider.Model
+     abort: AbortSignal
++    systemEstimate?: number  // Token.estimate of system prompt, for watermark calibration
+   }) {
+     const toolcalls: Record<string, MessageV2.ToolPart> = {}
+     let snapshot: string | undefined
+     let blocked = false
+     let attempt = 0
+     let needsCompaction = false
++    let budgetExceeded = false
+ 
+     const result = {
+       get message() {
+@@ -253,6 +411,55 @@ export namespace SessionProcessor {
+                     cost: usage.cost,
+                   })
+                   await Session.updateMessage(input.assistantMessage)
++
++                  // ── Usage log ───────────────────────────────────
++                  const stepEffective = effectiveTokens(usage.tokens)
++                  cumEffectiveTokens += stepEffective
++                  logUsage({
++                    sessionID: input.sessionID,
++                    messageID: input.assistantMessage.id,
++                    providerID: input.assistantMessage.providerID,
++                    modelID: input.assistantMessage.modelID,
++                    agent: input.assistantMessage.agent,
++                    tokens: usage.tokens,
++                    cost: usage.cost,
++                    cumEffective: cumEffectiveTokens,
++                    finish: value.finishReason,
++                  })
++
++                  // ── Snapshot: dump messages + usage ───────────────
++                  writeSnapshot({
++                    sessionID: input.sessionID,
++                    messageID: input.assistantMessage.id,
++                    agent: input.assistantMessage.agent,
++                    modelID: input.assistantMessage.modelID,
++                    providerID: input.assistantMessage.providerID,
++                    tokens: usage.tokens,
++                    cost: usage.cost,
++                    finish: value.finishReason,
++                    messages: LLM.getLastMessages(),
++                  })
++
++                  // ── Budget check (effective tokens) ─────────────
++                  if (Flag.OPENCODE_SESSION_TOKEN_BUDGET && cumEffectiveTokens > Flag.OPENCODE_SESSION_TOKEN_BUDGET) {
++                    log.warn("session token budget exceeded", {
++                      sessionID: input.sessionID,
++                      cumEffective: cumEffectiveTokens,
++                      budget: Flag.OPENCODE_SESSION_TOKEN_BUDGET,
++                    })
++                    // Insert budget exceeded message for agent
++                    await Session.updatePart({
++                      id: Identifier.ascending("part"),
++                      messageID: input.assistantMessage.id,
++                      sessionID: input.sessionID,
++                      type: "text",
++                      text: `\n\n⚠️ SESSION TOKEN BUDGET EXCEEDED\n\nUsed: ${cumEffectiveTokens.toLocaleString()} effective tokens\nBudget: ${Flag.OPENCODE_SESSION_TOKEN_BUDGET.toLocaleString()} effective tokens\n\nSession will exit in 300 seconds. Save your work immediately:\n1. Update devops/MEMORY.md with current progress\n2. Commit any uncommitted changes\n3. Document next steps\n`,
++                      synthetic: true,
++                    })
++                    budgetExceeded = true
++                    break
++                  }
++
+                   if (snapshot) {
+                     const patch = await Snapshot.patch(snapshot)
+                     if (patch.files.length) {
+@@ -271,8 +478,47 @@ export namespace SessionProcessor {
+                     sessionID: input.sessionID,
+                     messageID: input.assistantMessage.parentID,
+                   })
++                  // ── Watermark: record real context size for compaction calibration ──
++                  // Skip compaction agent — its context is not the main conversation
++                  const isCompactionAgent = input.assistantMessage.agent === "compaction"
++                  const realContext = usage.tokens.input + usage.tokens.cache.read
++                  const realMessageTokens = realContext - (input.systemEstimate || 0)
++                  if (realMessageTokens > 0 && !isCompactionAgent) {
++                    sessionWatermarks[hashSID(input.sessionID)] = {
++                      realMessageTokens,
++                      ts: Date.now(),
++                    }
++                    persistWatermarks()
++
++                    // ── Emit CompactionStats if this is the first finish-step after compaction ──
++                    const preKey = hashSID(input.sessionID)
++                    const pre = preCompactionState[preKey]
++                    if (pre) {
++                      delete preCompactionState[preKey]
++                      Bus.publish(Event.CompactionStats, {
++                        sessionID: input.sessionID,
++                        pre: {
++                          realMessageTokens: pre.watermark.realMessageTokens,
++                          ratio: pre.anchorStats.ratio,
++                          total: pre.anchorStats.total,
++                          prelude: pre.anchorStats.prelude,
++                          interlude: pre.anchorStats.interlude,
++                          temporal: pre.anchorStats.temporal,
++                        },
++                        post: {
++                          realMessageTokens,
++                        },
++                      })
++                    }
++                  }
+                   if (await SessionCompaction.isOverflow({ tokens: usage.tokens, model: input.model })) {
+-                    needsCompaction = true
++                    // Only trigger compaction when LLM is done with tool calls.
++                    // If finishReason is "tool-calls", the SDK will start another step
++                    // to feed tool results back to the LLM. Breaking here would leave
++                    // orphaned tool_results and corrupt the conversation.
++                    if (value.finishReason !== "tool-calls") {
++                      needsCompaction = true
++                    }
+                   }
+                   break
+ 
+@@ -334,7 +580,7 @@ export namespace SessionProcessor {
+                   })
+                   continue
+               }
+-              if (needsCompaction) break
++              if (needsCompaction || budgetExceeded) break
+             }
+           } catch (e: any) {
+             log.error("process", {
+@@ -399,6 +645,7 @@ export namespace SessionProcessor {
+           input.assistantMessage.time.completed = Date.now()
+           await Session.updateMessage(input.assistantMessage)
+           if (needsCompaction) return "compact"
++          if (budgetExceeded) return "stop"
+           if (blocked) return "stop"
+           if (input.assistantMessage.error) return "stop"
+           return "continue"
+diff --git a/packages/opencode/src/session/prompt.ts b/packages/opencode/src/session/prompt.ts
+index be813e823..97512002e 100644
+--- a/packages/opencode/src/session/prompt.ts
++++ b/packages/opencode/src/session/prompt.ts
+@@ -17,6 +17,7 @@ import { ProviderTransform } from "../provider/transform"
+ import { SystemPrompt } from "./system"
+ import { InstructionPrompt } from "./instruction"
+ import { Plugin } from "../plugin"
++import { Token } from "../util/token"
+ import PROMPT_PLAN from "../session/prompt/plan.txt"
+ import BUILD_SWITCH from "../session/prompt/build-switch.txt"
+ import MAX_STEPS from "../session/prompt/max-steps.txt"
+@@ -657,6 +658,7 @@ export namespace SessionPrompt {
+         agent,
+         abort,
+         sessionID,
++        systemEstimate: Token.estimate(system.join("\n")),
+         system,
+         messages: [
+           ...MessageV2.toModelMessages(sessionMessages, model),
+-- 
+2.43.0
+

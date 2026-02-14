@@ -1,0 +1,807 @@
+From be60d3fdf47ccb351e84afd1497c7f91307334a3 Mon Sep 17 00:00:00 2001
+From: nullgate <nullgate@outlook.com>
+Date: Thu, 12 Feb 2026 18:10:35 +0800
+Subject: [PATCH 3/6] =?UTF-8?q?feat:=20A-class=20patches=20=E2=80=94=20lim?=
+ =?UTF-8?q?it.input=20merge,=20OUTPUT=5FTOKEN=5FMAX=2064K,=20anchor-based?=
+ =?UTF-8?q?=20compaction,=20filterCompacted=20rewrite,=20fork=20fix?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ packages/opencode/src/provider/provider.ts  |   1 +
+ packages/opencode/src/provider/transform.ts |   2 +-
+ packages/opencode/src/session/compaction.ts | 482 ++++++++++++++++++--
+ packages/opencode/src/session/index.ts      |   4 +-
+ packages/opencode/src/session/message-v2.ts | 130 +++++-
+ 5 files changed, 572 insertions(+), 47 deletions(-)
+
+diff --git a/packages/opencode/src/provider/provider.ts b/packages/opencode/src/provider/provider.ts
+index 44bcf8adb..877663c2c 100644
+--- a/packages/opencode/src/provider/provider.ts
++++ b/packages/opencode/src/provider/provider.ts
+@@ -820,6 +820,7 @@ export namespace Provider {
+           options: mergeDeep(existingModel?.options ?? {}, model.options ?? {}),
+           limit: {
+             context: model.limit?.context ?? existingModel?.limit?.context ?? 0,
++            input: model.limit?.input ?? existingModel?.limit?.input ?? 0,
+             output: model.limit?.output ?? existingModel?.limit?.output ?? 0,
+           },
+           headers: mergeDeep(existingModel?.headers ?? {}, model.headers ?? {}),
+diff --git a/packages/opencode/src/provider/transform.ts b/packages/opencode/src/provider/transform.ts
+index 876a26fce..0837e220b 100644
+--- a/packages/opencode/src/provider/transform.ts
++++ b/packages/opencode/src/provider/transform.ts
+@@ -18,7 +18,7 @@ function mimeToModality(mime: string): Modality | undefined {
+ }
+ 
+ export namespace ProviderTransform {
+-  export const OUTPUT_TOKEN_MAX = Flag.OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX || 32_000
++  export const OUTPUT_TOKEN_MAX = Flag.OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX || 64_000
+ 
+   // Maps npm package to the key the AI SDK expects for providerOptions
+   function sdkKey(npm: string): string | undefined {
+diff --git a/packages/opencode/src/session/compaction.ts b/packages/opencode/src/session/compaction.ts
+index 924542605..5068a7d7b 100644
+--- a/packages/opencode/src/session/compaction.ts
++++ b/packages/opencode/src/session/compaction.ts
+@@ -14,10 +14,120 @@ import { Agent } from "@/agent/agent"
+ import { Plugin } from "@/plugin"
+ import { Config } from "@/config/config"
+ import { ProviderTransform } from "@/provider/transform"
++import type { ModelMessage } from "ai"
++import { writeFileSync, mkdirSync } from "fs"
++import { Flag } from "@/flag/flag"
+ 
+ export namespace SessionCompaction {
+   const log = Log.create({ service: "session.compaction" })
+ 
++  /**
++   * Safely stringify a value for display in sanitized tool messages.
++   * Handles circular references and limits output size.
++   */
++  function safeStringify(value: unknown): string {
++    if (typeof value === "string") return value
++    if (value === undefined || value === null) return ""
++    try {
++      return JSON.stringify(value) ?? ""
++    } catch {
++      return "[unserializable]"
++    }
++  }
++
++  /**
++   * Sanitizes ModelMessage array by converting tool-call and tool-result parts to plain text.
++   * This prevents 400 errors from strict API proxies that reject tool messages without tool definitions.
++   * Only used during compaction where tools: {} is intentionally empty.
++   *
++   * Per Oracle recommendation:
++   * - Convert tool-call/tool-result parts in assistant messages to text parts
++   * - Convert role:'tool' messages to role:'user' text messages (preserve order, don't filter)
++   * - Preserve toolCallId for context linkage
++   */
++  function extractOutput(output: unknown): string {
++    if (!output || typeof output !== "object") return safeStringify(output)
++    const o = output as Record<string, unknown>
++    if (o.type === "text" && typeof o.value === "string") return o.value
++    if (o.type === "json") return safeStringify(o.value)
++    return safeStringify(output)
++  }
++
++  /**
++   * Merge consecutive messages with the same role into one.
++   * sanitizeToolMessages() converts role:"tool" → role:"user", which can create
++   * consecutive user messages when a tool result is followed by a real user message.
++   * Anthropic API requires strict user/assistant alternation → 400 without this.
++   *
++   * Same fix exists in toModelMessages() (message-v2.ts) for the build-agent path.
++   * This one covers the compaction-agent path.
++   */
++  function mergeConsecutiveRoles(messages: ModelMessage[]): ModelMessage[] {
++    const merged: ModelMessage[] = []
++    for (const msg of messages) {
++      const prev = merged.length > 0 ? merged[merged.length - 1] : null
++      if (prev && prev.role === msg.role) {
++        // Concatenate content into the previous message
++        const prevContent = Array.isArray(prev.content) ? prev.content : [{ type: "text" as const, text: prev.content }]
++        const currContent = Array.isArray(msg.content) ? msg.content : [{ type: "text" as const, text: msg.content }]
++        prev.content = [...prevContent, ...currContent] as typeof prev.content
++      } else {
++        merged.push({ ...msg })
++      }
++    }
++    return merged
++  }
++
++  function sanitizeToolMessages(messages: ModelMessage[]): ModelMessage[] {
++    return messages.map((msg): ModelMessage => {
++      // Handle role:'tool' messages by converting to user text message
++      if (msg.role === "tool") {
++        const texts: string[] = []
++        if (Array.isArray(msg.content)) {
++          for (const part of msg.content) {
++            if (!part || typeof part !== "object") continue
++            if (part.type === "tool-result") {
++              const id = "toolCallId" in part ? part.toolCallId : ""
++              const name = "toolName" in part ? part.toolName : "unknown"
++              const result = extractOutput("output" in part ? part.output : "")
++              texts.push(`[Tool Result${id ? ` (${id})` : ""} ${name}: ${result}]`)
++            }
++          }
++        }
++        return {
++          role: "user",
++          content: texts.join("\n") || "[Tool result converted to text]",
++        }
++      }
++
++      if (typeof msg.content === "string") return msg
++      if (!Array.isArray(msg.content)) return msg
++
++      // Only process assistant messages' tool parts
++      if (msg.role === "assistant") {
++        const newContent = msg.content.map((part) => {
++          if (!part || typeof part !== "object") return part
++          if (part.type === "tool-call") {
++            const id = "toolCallId" in part ? part.toolCallId : ""
++            const name = "toolName" in part ? part.toolName : "unknown"
++            const input = safeStringify("input" in part ? part.input : "")
++            return { type: "text" as const, text: `[Tool Call${id ? ` (${id})` : ""}: ${name}(${input})]` }
++          }
++          if (part.type === "tool-result") {
++            const id = "toolCallId" in part ? part.toolCallId : ""
++            const name = "toolName" in part ? part.toolName : "unknown"
++            const result = extractOutput("output" in part ? part.output : "")
++            return { type: "text" as const, text: `[Tool Result${id ? ` (${id})` : ""} ${name}: ${result}]` }
++          }
++          return part
++        })
++        return { ...msg, content: newContent }
++      }
++
++      return msg
++    })
++  }
++
+   export const Event = {
+     Compacted: BusEvent.define(
+       "session.compacted",
+@@ -50,8 +160,118 @@ export namespace SessionCompaction {
+   export const PRUNE_MINIMUM = 20_000
+   export const PRUNE_PROTECT = 40_000
+ 
++  export const SUMMARY_BUDGET = 12_500
++  export const PRESERVE_BUDGET = 32_000  // 25K→32K: reduce risk of losing tool-call context during compaction
++  export const CHECKPOINT_BUDGET = 50_000
++
++  const CHECKPOINT_MARKER = "═══ CHECKPOINT"
++
+   const PRUNE_PROTECTED_TOOLS = ["skill"]
+ 
++  function messagePayload(message: MessageV2.WithParts) {
++    const parts = [] as string[]
++    for (const part of message.parts) {
++      if (part.type === "text") {
++        if (part.synthetic) continue
++        if (part.ignored) continue
++        parts.push(part.text)
++      }
++      if (part.type === "tool") {
++        if (part.state.status !== "completed") continue
++        // Include tool call input (parameters) — previously omitted, causing
++        // severe underestimation for messages with many tool calls
++        try {
++          const input = JSON.stringify(part.state.input)
++          if (input && input !== "{}") parts.push(input)
++        } catch {}
++        const output = part.state.time.compacted ? "[Old tool result content cleared]" : part.state.output
++        parts.push(output)
++      }
++    }
++    return parts.join("\n")
++  }
++
++  function messageTokens(message: MessageV2.WithParts) {
++    return Token.estimate(messagePayload(message))
++  }
++
++  function hasCheckpointMarker(message: MessageV2.WithParts) {
++    return message.parts.some(
++      (part) => part.type === "text" && part.text.includes(CHECKPOINT_MARKER),
++    )
++  }
++
++  export function selectAnchor(input: {
++    messages: MessageV2.WithParts[]
++    summaryBudget: number
++    preserveBudget: number
++    checkpointBudget: number
++  }) {
++    // === Pass 1: temporal — walk backwards, collect ≤ preserveBudget tokens ===
++    const temporal = [] as MessageV2.WithParts[]
++    let temporalTokens = 0
++    const reversed = [...input.messages].reverse()
++
++    for (const message of reversed) {
++      const estimate = messageTokens(message)
++      if (temporal.length === 0) {
++        temporal.unshift(message)
++        temporalTokens = estimate
++        if (estimate > input.preserveBudget) break
++        continue
++      }
++      if (temporalTokens + estimate > input.preserveBudget) break
++      temporal.unshift(message)
++      temporalTokens += estimate
++    }
++
++    const anchorMessageID = temporal.length > 0 ? temporal[0].info.id : ""
++    const remaining = input.messages.slice(0, input.messages.length - temporal.length)
++
++    // === Pass 2: prelude — find checkpoint or fall back to budget-based prefix ===
++    // Precompute prefix sums for token counts.
++    const prefixTokens = [] as number[]
++    let cumulative = 0
++    for (const message of remaining) {
++      cumulative += messageTokens(message)
++      prefixTokens.push(cumulative)
++    }
++
++    // Strategy A: scan backwards for the latest checkpoint whose prefix fits within checkpointBudget
++    let preludeEndIndex = -1
++    for (let i = remaining.length - 1; i >= 0; i--) {
++      if (!hasCheckpointMarker(remaining[i])) continue
++      if (prefixTokens[i] <= input.checkpointBudget) {
++        preludeEndIndex = i
++        break
++      }
++      // > checkpointBudget — skip this checkpoint, keep looking for an earlier one
++    }
++
++    // Strategy B: no valid checkpoint found — collect ≤ preserveBudget tokens from the start
++    if (preludeEndIndex < 0 && remaining.length > 0) {
++      for (let i = 0; i < remaining.length; i++) {
++        if (prefixTokens[i] > input.preserveBudget) break
++        preludeEndIndex = i
++      }
++    }
++
++    const prelude = preludeEndIndex >= 0 ? remaining.slice(0, preludeEndIndex + 1) : []
++    const preludeMessageID = preludeEndIndex >= 0 ? remaining[preludeEndIndex].info.id : ""
++
++    // === interlude = everything between prelude and temporal ===
++    const interludeStart = preludeEndIndex >= 0 ? preludeEndIndex + 1 : 0
++    const interlude = remaining.slice(interludeStart)
++
++    return {
++      anchorMessageID,
++      preludeMessageID,
++      prelude,
++      interlude,
++      temporal,
++    }
++  }
++
+   // goes backwards through parts until there are 40_000 tokens worth of tool
+   // calls. then erases output of previous tool calls. idea is to throw away old
+   // tool calls that are no longer relevant.
+@@ -98,6 +318,40 @@ export namespace SessionCompaction {
+     }
+   }
+ 
++  function debugLog(stage: string, data: Record<string, unknown>) {
++    const dir = Flag.OPENCODE_COMPACTION_DEBUG_DIR
++    if (!dir) return
++    try {
++      mkdirSync(dir, { recursive: true })
++      const ts = new Date().toISOString().replace(/[:.]/g, "-")
++      const filepath = `${dir}/${ts}_${stage}.json`
++      writeFileSync(filepath, JSON.stringify(data, null, 2))
++    } catch {}
++  }
++
++  function summarizeMessages(msgs: MessageV2.WithParts[]) {
++    return msgs.map((m) => ({
++      id: m.info.id,
++      role: m.info.role,
++      tokens: messageTokens(m),
++      preview: messagePayload(m).slice(0, 200),
++    }))
++  }
++
++  function fullMessages(msgs: MessageV2.WithParts[]) {
++    return msgs.map((m) => ({
++      id: m.info.id,
++      role: m.info.role,
++      tokens: messageTokens(m),
++      content: messagePayload(m),
++    }))
++  }
++
++  function sectionStats(label: string, msgs: MessageV2.WithParts[]) {
++    const tokens = msgs.reduce((n, m) => n + messageTokens(m), 0)
++    return { label, count: msgs.length, tokens }
++  }
++
+   export async function process(input: {
+     parentID: string
+     messages: MessageV2.WithParts[]
+@@ -106,6 +360,71 @@ export namespace SessionCompaction {
+     auto: boolean
+   }) {
+     const userMessage = input.messages.findLast((m) => m.info.id === input.parentID)!.info as MessageV2.User
++
++    // ── Watermark calibration: use real API token count to calibrate budget ──
++    const watermark = SessionProcessor.getWatermark(input.sessionID)
++    const estimatedTokens = input.messages.reduce((n, m) => n + messageTokens(m), 0)
++    const FALLBACK_RATIO = 2.5  // empirical: real tokens ≈ 2-2.6x estimated (no system prompt, no JSON overhead in estimate)
++    let ratio = FALLBACK_RATIO
++    if (watermark && estimatedTokens > 0) {
++      ratio = watermark.realMessageTokens / estimatedTokens
++      ratio = Math.max(1, Math.min(ratio, 5))  // clamp [1, 5]
++    }
++
++    // Safety: refuse manual compaction if context is too small.
++    // Need at least PRESERVE_BUDGET * 2 real tokens to have a meaningful interlude.
++    const MIN_CONTEXT = PRESERVE_BUDGET * 2  // 64K
++    const realContext = watermark?.realMessageTokens ?? estimatedTokens * FALLBACK_RATIO
++    if (!input.auto && realContext < MIN_CONTEXT) {
++      log.warn("compaction skipped: context too small", {
++        realContext: Math.round(realContext),
++        minContext: MIN_CONTEXT,
++        hasWatermark: !!watermark,
++      })
++      return "continue"
++    }
++
++    const calibratedPreserve = Math.floor(PRESERVE_BUDGET / ratio)
++    const calibratedCheckpoint = Math.floor(CHECKPOINT_BUDGET / ratio)
++
++    const anchor = selectAnchor({
++      messages: input.messages,
++      summaryBudget: SUMMARY_BUDGET,
++      preserveBudget: calibratedPreserve,
++      checkpointBudget: calibratedCheckpoint,
++    })
++    const { anchorMessageID, preludeMessageID, prelude, interlude, temporal } = anchor
++
++    debugLog("1-select", {
++      total: input.messages.length,
++      totalTokens: estimatedTokens,
++      watermark,
++      ratio,
++      anchorMessageID,
++      preludeMessageID,
++      budgets: { summary: SUMMARY_BUDGET, preserve: PRESERVE_BUDGET, checkpoint: CHECKPOINT_BUDGET },
++      calibratedBudgets: { preserve: calibratedPreserve, checkpoint: calibratedCheckpoint },
++      stats: {
++        prelude: sectionStats("prelude", prelude),
++        interlude: sectionStats("interlude", interlude),
++        temporal: sectionStats("temporal", temporal),
++      },
++      prelude: { count: prelude.length, messages: summarizeMessages(prelude) },
++      interlude: { count: interlude.length, messages: summarizeMessages(interlude) },
++      temporal: { count: temporal.length, messages: summarizeMessages(temporal) },
++    })
++
++    // Safety: refuse compaction if interlude is too small to be meaningful.
++    // With < 3 messages, the compaction agent has nothing useful to summarize.
++    if (interlude.length < 3) {
++      log.warn("compaction skipped: interlude too small", {
++        interlude: interlude.length,
++        total: input.messages.length,
++        auto: input.auto,
++      })
++      return "continue"
++    }
++
+     const agent = await Agent.get("compaction")
+     const model = agent.model
+       ? await Provider.getModel(agent.model.providerID, agent.model.modelID)
+@@ -136,6 +455,18 @@ export namespace SessionCompaction {
+         created: Date.now(),
+       },
+     })) as MessageV2.Assistant
++    const parentMessage = await MessageV2.get({
++      sessionID: input.sessionID,
++      messageID: input.parentID,
++    })
++    const compactionPart = parentMessage.parts.find((part) => part.type === "compaction")
++    if (compactionPart) {
++      await Session.updatePart({
++        ...compactionPart,
++        anchorMessageID,
++        preludeMessageID,
++      })
++    }
+     const processor = SessionProcessor.create({
+       assistantMessage: msg,
+       sessionID: input.sessionID,
+@@ -148,58 +479,120 @@ export namespace SessionCompaction {
+       { sessionID: input.sessionID },
+       { context: [], prompt: undefined },
+     )
+-    const defaultPrompt = `Provide a detailed prompt for continuing our conversation above.
+-Focus on information that would be helpful for continuing the conversation, including what we did, what we're doing, which files we're working on, and what we're going to do next.
+-The summary that you construct will be used so that another agent can read it and continue the work.
+ 
+-When constructing the summary, try to stick to this template:
+----
+-## Goal
++    // ── Serialize conversation into XML-wrapped single user message ──
++    // This prevents the model from entering "continuation mode" by treating
++    // the conversation as quoted data rather than an active dialogue.
++    const sanitize = (msgs: MessageV2.WithParts[]) =>
++      msgs.length > 0 ? mergeConsecutiveRoles(sanitizeToolMessages(MessageV2.toModelMessages(msgs, model))) : []
+ 
+-[What goal(s) is the user trying to accomplish?]
++    function serializeMessages(msgs: ModelMessage[]): string {
++      return msgs.map((m) => {
++        const role = m.role === "assistant" ? "assistant" : "user"
++        const text = typeof m.content === "string"
++          ? m.content
++          : Array.isArray(m.content)
++            ? m.content.map((p: any) => (typeof p === "string" ? p : p?.text ?? "")).join("\n")
++            : ""
++        return `[${role}]\n${text}`
++      }).join("\n\n")
++    }
+ 
+-## Instructions
++    const preludeMessages = sanitize(prelude)
++    const interludeMessages = sanitize(interlude)
++    const preludeText = serializeMessages(preludeMessages)
++    const interludeText = serializeMessages(interludeMessages)
+ 
+-- [What important instructions did the user give you that are relevant]
+-- [If there is a plan or spec, include information about it so next agent can continue using it]
++    const COMPLETION_MARKER = "═══ COMPACTION COMPLETED ═══"
+ 
+-## Discoveries
++    // Build the compaction instruction that goes after the conversation block
++    const defaultInstruction = [
++      "═══ COMPACTION INSTRUCTION ═══",
++      "Generate a summary of ONLY the <interlude> section above.",
++      "Do NOT continue the conversation. Do NOT execute tool calls. Do NOT repeat prelude content.",
++      "Output ONLY a structured summary following the format in the system prompt.",
++      `End your output with exactly: ${COMPLETION_MARKER}`,
++    ].join("\n")
++    const instruction = compacting.prompt ?? [defaultInstruction, ...compacting.context].join("\n\n")
+ 
+-[What notable things were learned during this conversation that would be useful for the next agent to know when continuing the work]
++    // Single user message with XML-wrapped conversation + repeated instruction
++    const conversationBlock = [
++      "<conversation>",
++      ...(preludeText ? ["<prelude>", preludeText, "</prelude>"] : []),
++      "<interlude>",
++      interludeText,
++      "</interlude>",
++      "</conversation>",
++      "",
++      instruction,
++    ].join("\n")
+ 
+-## Accomplished
++    const compactionMessages: ModelMessage[] = [
++      { role: "user" as const, content: conversationBlock },
++    ]
+ 
+-[What work has been completed, what work is still in progress, and what work is left?]
++    debugLog("2-pre-compact", {
++      model: `${model.providerID}/${model.id}`,
++      agentPrompt: agent.prompt ?? null,
++      instruction,
++      messageCount: compactionMessages.length,
++      preludeChars: preludeText.length,
++      interludeChars: interludeText.length,
++      messages: compactionMessages,
++    })
+ 
+-## Relevant files / directories
++    // ── Execute compaction with retry on missing completion marker ──
++    const MAX_ATTEMPTS = 2
+ 
+-[Construct a structured list of relevant files that have been read, edited, or created that pertain to the task at hand. If all the files in a directory are relevant, include the path to the directory.]
+----`
++    let summaryText = ""
++    let result: string = "continue"
+ 
+-    const promptText = compacting.prompt ?? [defaultPrompt, ...compacting.context].join("\n\n")
+-    const result = await processor.process({
+-      user: userMessage,
+-      agent,
+-      abort: input.abort,
+-      sessionID: input.sessionID,
+-      tools: {},
+-      system: [],
+-      messages: [
+-        ...MessageV2.toModelMessages(input.messages, model),
+-        {
+-          role: "user",
+-          content: [
+-            {
+-              type: "text",
+-              text: promptText,
+-            },
+-          ],
+-        },
+-      ],
+-      model,
++    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
++      result = await processor.process({
++        user: userMessage,
++        agent,
++        abort: input.abort,
++        sessionID: input.sessionID,
++        tools: {},
++        system: [],
++        messages: compactionMessages,
++        model,
++        maxOutputTokensOverride: SUMMARY_BUDGET,
++      })
++
++      const summaryParts = (await MessageV2.parts(msg.id)).filter((p) => p.type === "text")
++      summaryText = summaryParts.map((p) => p.type === "text" ? p.text : "").join("\n")
++
++      // Truncate at first completion marker to prevent repeated output
++      const markerPos = summaryText.indexOf(COMPLETION_MARKER)
++      if (markerPos >= 0) {
++        summaryText = summaryText.slice(0, markerPos + COMPLETION_MARKER.length)
++        log.info("compaction completed", { attempt, tokens: Token.estimate(summaryText) })
++        break
++      }
++
++      if (attempt < MAX_ATTEMPTS) {
++        log.warn("compaction missing completion marker, retrying", { attempt, tokens: Token.estimate(summaryText), preview: summaryText.slice(0, 200) })
++        // Retry with the same messages — the model may produce a valid summary on second attempt
++        continue
++      }
++
++      log.warn("compaction failed after retries", { attempts: MAX_ATTEMPTS, tokens: Token.estimate(summaryText), preview: summaryText.slice(0, 200) })
++    }
++    debugLog("3-post-compact", {
++      result,
++      error: processor.message.error ?? null,
++      summaryTokens: Token.estimate(summaryText),
++      completionMarkerFound: summaryText.includes(COMPLETION_MARKER),
++      summary: summaryText,
++      sections: {
++        prelude: fullMessages(prelude),
++        interlude: fullMessages(interlude),
++        temporal: fullMessages(temporal),
++      },
+     })
+ 
+-    if (result === "continue" && input.auto) {
++    if (result === "continue") {
+       const continueMsg = await Session.updateMessage({
+         id: Identifier.ascending("message"),
+         role: "user",
+@@ -216,7 +609,7 @@ When constructing the summary, try to stick to this template:
+         sessionID: input.sessionID,
+         type: "text",
+         synthetic: true,
+-        text: "Continue if you have next steps, or stop and ask for clarification if you are unsure how to proceed.",
++        text: Flag.OPENCODE_COMPACTION_CONTINUE_PROMPT || "Continue if you have next steps, or stop and ask for clarification if you are unsure how to proceed.",
+         time: {
+           start: Date.now(),
+           end: Date.now(),
+@@ -224,6 +617,15 @@ When constructing the summary, try to stick to this template:
+       })
+     }
+     if (processor.message.error) return "stop"
++    // Reset watermark so the build agent's first finish-step writes a fresh one.
++    // Pass pre-compaction anchor stats for the CompactionStats event.
++    SessionProcessor.resetWatermark(input.sessionID, {
++      total: input.messages.length,
++      ratio,
++      prelude: { count: prelude.length, tokens: prelude.reduce((n, m) => n + messageTokens(m), 0) },
++      interlude: { count: interlude.length, tokens: interlude.reduce((n, m) => n + messageTokens(m), 0) },
++      temporal: { count: temporal.length, tokens: temporal.reduce((n, m) => n + messageTokens(m), 0) },
++    })
+     Bus.publish(Event.Compacted, { sessionID: input.sessionID })
+     return "continue"
+   }
+diff --git a/packages/opencode/src/session/index.ts b/packages/opencode/src/session/index.ts
+index b0ffaaf70..e73bacb35 100644
+--- a/packages/opencode/src/session/index.ts
++++ b/packages/opencode/src/session/index.ts
+@@ -170,7 +170,9 @@ export namespace Session {
+         directory: Instance.directory,
+         title,
+       })
+-      const msgs = await messages({ sessionID: input.sessionID })
++      // Use filterCompacted to only copy messages the model actually sees,
++      // excluding interlude messages from previous compactions.
++      const msgs = await MessageV2.filterCompacted(MessageV2.stream(input.sessionID))
+       const idMap = new Map<string, string>()
+ 
+       for (const msg of msgs) {
+diff --git a/packages/opencode/src/session/message-v2.ts b/packages/opencode/src/session/message-v2.ts
+index 70763548c..8d5591a1e 100644
+--- a/packages/opencode/src/session/message-v2.ts
++++ b/packages/opencode/src/session/message-v2.ts
+@@ -3,6 +3,7 @@ import z from "zod"
+ import { NamedError } from "@opencode-ai/util/error"
+ import { APICallError, convertToModelMessages, LoadAPIKeyError, type ModelMessage, type UIMessage } from "ai"
+ import { Identifier } from "../id/id"
++import { appendFileSync } from "fs"
+ import { LSP } from "../lsp"
+ import { Snapshot } from "@/snapshot"
+ import { fn } from "@/util/fn"
+@@ -11,6 +12,7 @@ import { ProviderError } from "@/provider/error"
+ import { iife } from "@/util/iife"
+ import { type SystemError } from "bun"
+ import type { Provider } from "@/provider/provider"
++import { Flag } from "@/flag/flag"
+ 
+ export namespace MessageV2 {
+   export const OutputLengthError = NamedError.create("MessageOutputLengthError", z.object({}))
+@@ -192,6 +194,8 @@ export namespace MessageV2 {
+   export const CompactionPart = PartBase.extend({
+     type: z.literal("compaction"),
+     auto: z.boolean(),
++    anchorMessageID: z.string().optional(),
++    preludeMessageID: z.string().optional(),
+   }).meta({
+     ref: "CompactionPart",
+   })
+@@ -560,7 +564,7 @@ export namespace MessageV2 {
+           if (part.type === "compaction") {
+             userMessage.parts.push({
+               type: "text",
+-              text: "What did we do so far?",
++              text: Flag.OPENCODE_COMPACTION_RECALL_PROMPT || "What did we do so far?",
+             })
+           }
+           if (part.type === "subtask") {
+@@ -691,8 +695,44 @@ export namespace MessageV2 {
+ 
+     const tools = Object.fromEntries(Array.from(toolNames).map((toolName) => [toolName, { toModelOutput }]))
+ 
++    // [PATCH] Merge consecutive messages with the same role to ensure strict
++    // user/assistant alternation (required by Anthropic API).
++    //
++    // Root cause: opencode's multi-step tool loop stores each step as a separate
++    // assistant message. Normally harmless, but after compaction filterCompacted()
++    // removes interlude messages, leaving adjacent assistant messages without
++    // intervening user messages.
++    //
++    // This covers the BUILD-AGENT path (toModelMessages → convertToModelMessages).
++    // The COMPACTION-AGENT path has a parallel fix: mergeConsecutiveRoles() in
++    // compaction.ts, applied after sanitizeToolMessages().
++    const merged: UIMessage[] = []
++    const violations: Array<{ index: number; role: string; prevId: string; currId: string }> = []
++    for (const msg of result) {
++      if (merged.length > 0 && merged[merged.length - 1].role === msg.role) {
++        violations.push({
++          index: result.indexOf(msg),
++          role: msg.role,
++          prevId: merged[merged.length - 1].id,
++          currId: msg.id,
++        })
++        merged[merged.length - 1].parts.push(...msg.parts)
++      } else {
++        merged.push({ ...msg, parts: [...msg.parts] })
++      }
++    }
++    if (violations.length > 0) {
++      // Warn: data violates Anthropic's strict user/assistant alternation requirement.
++      // Dump to ./calldump-role-violation.log in cwd for post-mortem analysis.
++      try {
++        const ts = new Date().toISOString()
++        appendFileSync("calldump-role-violation.log",
++          `${ts} WARN consecutive-role-merge: ${result.length}→${merged.length} msgs, ${violations.length} violations: ${violations.map(v => `[${v.index}]${v.role}`).join(",")}\n`)
++      } catch {}
++    }
++
+     return convertToModelMessages(
+-      result.filter((msg) => msg.parts.some((part) => part.type !== "step-start")),
++      merged.filter((msg) => msg.parts.some((part) => part.type !== "step-start")),
+       {
+         //@ts-expect-error (convertToModelMessages expects a ToolSet but only actually needs tools[name]?.toModelOutput)
+         tools,
+@@ -736,17 +776,97 @@ export namespace MessageV2 {
+   export async function filterCompacted(stream: AsyncIterable<MessageV2.WithParts>) {
+     const result = [] as MessageV2.WithParts[]
+     const completed = new Set<string>()
++    const state = {
++      anchor: "",
++      prelude: "",
++      marker: -1,
++      markerID: "",
++      anchorFound: false,
++    }
++    // Debug: track filterCompacted behavior
++    const debugDir = process.env.OPENCODE_COMPACTION_DEBUG_DIR
++    const debugLines: string[] = []
++    const dbg = (msg: string) => { if (debugDir) debugLines.push(msg) }
++
+     for await (const msg of stream) {
+       result.push(msg)
++
++      // Phase 3: past anchor, collecting prelude prefix — read to end of stream
++      if (state.anchorFound && state.prelude) continue
++
++      // Phase 1: looking for anchor (temporal suffix boundary)
++      if (state.anchor && msg.info.id === state.anchor) {
++        state.anchorFound = true
++        dbg(`anchorFound: ${msg.info.id} at result[${result.length - 1}]`)
++        if (!state.prelude) break
++        continue
++      }
++
++      // Find the compaction marker
+       if (
++        state.marker < 0 &&
+         msg.info.role === "user" &&
+         completed.has(msg.info.id) &&
+         msg.parts.some((part) => part.type === "compaction")
+-      )
+-        break
+-      if (msg.info.role === "assistant" && msg.info.summary && msg.info.finish) completed.add(msg.info.parentID)
++      ) {
++        state.marker = result.length - 1
++        state.markerID = msg.info.id
++        const part = msg.parts.find((part) => part.type === "compaction") as MessageV2.CompactionPart | undefined
++        const anchor = part?.anchorMessageID
++        if (!anchor) break
++        state.anchor = anchor
++        state.prelude = part?.preludeMessageID ?? ""
++        dbg(`markerFound: ${msg.info.id} at result[${result.length - 1}], anchor=${anchor}, prelude=${state.prelude}`)
++        if (msg.info.id === anchor) {
++          state.anchorFound = true
++          if (!state.prelude) break
++        }
++      }
++      // Debug: log compaction markers that fail the completed check
++      if (
++        state.marker < 0 &&
++        msg.info.role === "user" &&
++        !completed.has(msg.info.id) &&
++        msg.parts.some((part) => part.type === "compaction")
++      ) {
++        dbg(`markerSkipped: ${msg.info.id} NOT in completed (completed=${JSON.stringify([...completed])})`)
++      }
++      if (msg.info.role === "assistant" && msg.info.summary && msg.info.finish) {
++        completed.add(msg.info.parentID)
++        dbg(`completed: added ${msg.info.parentID} from assistant ${msg.info.id} (summary=${msg.info.summary}, finish=${msg.info.finish})`)
++      }
+     }
++
++    // Safety: if anchor was set but never found, truncate to marker
++    if (state.anchor && !state.anchorFound && state.marker >= 0) result.length = state.marker + 1
++
+     result.reverse()
++    // result is now chronological: [prelude...] [compaction+summary] [temporal...]
++    // Drop the interlude (messages between prelude and compaction marker)
++    if (state.prelude && state.anchorFound) {
++      const preludeIdx = result.findIndex((m) => m.info.id === state.prelude)
++      const anchorIdx = result.findIndex((m) => m.info.id === state.anchor)
++      const markerIdx = result.findIndex((m) => m.info.id === state.markerID)
++      dbg(`splice: preludeIdx=${preludeIdx}, anchorIdx=${anchorIdx}, markerIdx=${markerIdx}, total=${result.length}`)
++      // Drop interlude only: [prelude+1 .. anchor-1]
++      // Chronological order: [prelude] [interlude] [anchor=temporal start] [temporal] [marker+summary] [new msgs]
++      if (preludeIdx >= 0 && anchorIdx > preludeIdx + 1) {
++        const removed = anchorIdx - preludeIdx - 1
++        result.splice(preludeIdx + 1, anchorIdx - preludeIdx - 1)
++        dbg(`spliced: removed ${removed} interlude messages, result=${result.length}`)
++      }
++    }
++
++    // Write debug log
++    if (debugDir && debugLines.length > 0) {
++      try {
++        const { mkdirSync, appendFileSync } = await import("fs")
++        mkdirSync(debugDir, { recursive: true })
++        const ts = new Date().toISOString().replace(/[:.]/g, "-")
++        appendFileSync(`${debugDir}/${ts}_filterCompacted.log`, debugLines.join("\n") + "\n\nstate=" + JSON.stringify(state) + "\nresult.length=" + result.length + "\n")
++      } catch {}
++    }
++
+     return result
+   }
+ 
+-- 
+2.43.0
+
